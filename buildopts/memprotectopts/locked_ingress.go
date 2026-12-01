@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"unsafe"
+
+	"github.com/trimble-oss/tierceron-core/v2/internal/memtrace"
 )
 
 const lockedReadInitialSize = 4096
@@ -12,6 +14,7 @@ const lockedReadInitialSize = 4096
 // so the payload never lands in unprotected storage. Release the returned
 // buffer with LockedFree once its sensitive content has been consumed.
 func LockedReadAll(r io.Reader) ([]byte, error) {
+	memtrace.Printf("LockedReadAll: allocate initial locked buffer")
 	buf, err := LockedAlloc(lockedReadInitialSize)
 	if err != nil {
 		return nil, err
@@ -19,6 +22,7 @@ func LockedReadAll(r io.Reader) ([]byte, error) {
 	total := 0
 	for {
 		if total == len(buf) {
+			memtrace.Printf("LockedReadAll: grow locked buffer, copy data, release old buffer")
 			grown, err := LockedAlloc(len(buf) * 2)
 			if err != nil {
 				LockedFree(buf)
@@ -31,12 +35,15 @@ func LockedReadAll(r io.Reader) ([]byte, error) {
 			}
 			buf = grown
 		}
+		memtrace.Printf("LockedReadAll: read directly into locked buffer")
 		n, err := r.Read(buf[total:])
 		total += n
 		if err == io.EOF {
+			memtrace.Printf("LockedReadAll: reached EOF")
 			return buf[:total], nil
 		}
 		if err != nil {
+			memtrace.Printf("LockedReadAll: reader failed; release locked buffer")
 			LockedFree(buf)
 			return nil, err
 		}
@@ -49,6 +56,7 @@ func LockedReadAll(r io.Reader) ([]byte, error) {
 // into locked memory and live until MemUnprotectAll. Values containing escape
 // sequences are left in body for the caller to protect after decoding.
 func ExtractLockedStrings(body []byte, keys ...string) (map[string]string, error) {
+	memtrace.Printf("ExtractLockedStrings: scan JSON for requested unescaped string fields")
 	spans := make(map[string][2]int, len(keys))
 	total := 0
 	i := 0
@@ -94,14 +102,17 @@ func ExtractLockedStrings(body []byte, keys ...string) (map[string]string, error
 	}
 	extracted := make(map[string]string, len(spans))
 	if total == 0 {
+		memtrace.Printf("ExtractLockedStrings: no fields to extract")
 		return extracted, nil
 	}
+	memtrace.Printf("ExtractLockedStrings: allocate locked storage for %d field(s)", len(spans))
 	locked, err := LockedAlloc(total)
 	if err != nil {
 		return nil, err
 	}
 	offset := 0
 	for key, span := range spans {
+		memtrace.Printf("ExtractLockedStrings: copy field into locked storage and redact source")
 		value := body[span[0]:span[1]]
 		copy(locked[offset:], value)
 		extracted[key] = unsafe.String(&locked[offset], len(value))
@@ -147,6 +158,7 @@ func skipJSONSpace(body []byte, i int) int {
 // Values whose backing is shared with a map in shared are kept, as are
 // pointer-typed entries, which share cached values by convention.
 func ReleaseStringValues(m map[string]any, shared ...map[string]any) error {
+	memtrace.Printf("ReleaseStringValues: identify shared backing to retain")
 	retained := make(map[*byte]struct{})
 	for _, sharedMap := range shared {
 		for _, value := range sharedMap {
@@ -169,8 +181,10 @@ func ReleaseStringValues(m map[string]any, shared ...map[string]any) error {
 			continue
 		}
 		if _, keep := retained[unsafe.StringData(text)]; keep {
+			memtrace.Printf("ReleaseStringValues: retain shared string")
 			continue
 		}
+		memtrace.Printf("ReleaseStringValues: release unshared string owner")
 		if err := MemRelease(nil, &text); err != nil {
 			result = err
 			continue

@@ -14,6 +14,23 @@ func LoadOptions() Option {
 
 var BuildOptions *OptionsBuilder
 
+func ResolveRegionAlias(region string) string {
+	switch region {
+	case "US", "dev":
+		if BuildOptions.IsPluginHardwired() {
+			return "west"
+		}
+		return "east"
+	case "qa":
+		if BuildOptions.IsPluginHardwired() {
+			return "east"
+		}
+		return "west"
+	default:
+		return region
+	}
+}
+
 func NewOptionsBuilder(opts ...Option) {
 	BuildOptions = &OptionsBuilder{}
 	for _, opt := range opts {

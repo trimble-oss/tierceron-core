@@ -26,6 +26,11 @@ func Mlock2Release(logger *log.Logger, sensitive *string) error {
 	return nil
 }
 
+// BeginProtectedOperation is a no-op; no memory is locked on this platform.
+func BeginProtectedOperation() func() error {
+	return func() error { return nil }
+}
+
 // LockedAlloc is unavailable; memory cannot be locked on this platform.
 func LockedAlloc(size int) ([]byte, error) {
 	return nil, errors.New("memory locking is not supported on this platform")

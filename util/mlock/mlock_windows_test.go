@@ -29,11 +29,11 @@ func testMemoryLocker() *memoryLocker {
 func TestMemoryLockerSharesAllocation(t *testing.T) {
 	locker := testMemoryLocker()
 	value := strings.Repeat("x", 32)
-	if err := locker.protect(&value, false); err != nil {
+	if err := locker.protect(&value); err != nil {
 		t.Fatal(err)
 	}
 	part := value[8:]
-	if err := locker.protect(&part, false); err != nil {
+	if err := locker.protect(&part); err != nil {
 		t.Fatal(err)
 	}
 	if part != strings.Repeat("x", 24) || len(locker.allocations) != 1 {
@@ -52,7 +52,7 @@ func TestMemoryLockerLockFailure(t *testing.T) {
 	want := errors.New("lock denied")
 	locker.lock = func(uintptr, uintptr) error { return want }
 	value := strings.Repeat("x", 32)
-	if err := locker.protect(&value, false); !errors.Is(err, want) {
+	if err := locker.protect(&value); !errors.Is(err, want) {
 		t.Fatalf("got %v; want %v", err, want)
 	}
 	if len(locker.allocations) != 0 || value != strings.Repeat("x", 32) {
@@ -69,7 +69,7 @@ func TestMemoryLockerQuotaFailureDoesNotAllocate(t *testing.T) {
 		return 0, nil
 	}
 	value := "sensitive"
-	if err := locker.protect(&value, false); !errors.Is(err, want) {
+	if err := locker.protect(&value); !errors.Is(err, want) {
 		t.Fatalf("got %v; want %v", err, want)
 	}
 	if value != "sensitive" || len(locker.allocations) != 0 {
@@ -77,7 +77,7 @@ func TestMemoryLockerQuotaFailureDoesNotAllocate(t *testing.T) {
 	}
 }
 
-func TestMemoryLockerMoveErasesSource(t *testing.T) {
+func TestMemoryLockerProtectPreservesSharedSource(t *testing.T) {
 	locker := testMemoryLocker()
 	t.Cleanup(func() {
 		if err := locker.release(); err != nil {
@@ -86,23 +86,25 @@ func TestMemoryLockerMoveErasesSource(t *testing.T) {
 	})
 	source := []byte("sensitive-material")
 	value := unsafe.String(unsafe.SliceData(source), len(source))
-	if err := locker.protect(&value, true); err != nil {
+	alias := value
+	if err := locker.protect(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != "sensitive-material" || alias != "sensitive-material" {
+		t.Fatal("protecting a value corrupted its shared source")
+	}
+	duplicate := alias
+	if err := locker.protect(&duplicate); err != nil {
+		t.Fatal(err)
+	}
+	if duplicate != "sensitive-material" || alias != "sensitive-material" {
+		t.Fatal("deduplicating a value corrupted its shared source")
+	}
+	if err := locker.protect(&value); err != nil {
 		t.Fatal(err)
 	}
 	if value != "sensitive-material" {
-		t.Fatal("moved value was corrupted")
-	}
-	for _, b := range source {
-		if b != 0 {
-			t.Fatal("move did not erase the unlocked source")
-		}
-	}
-	// A value already backed by locked memory has no source to erase.
-	if err := locker.protect(&value, true); err != nil {
-		t.Fatal(err)
-	}
-	if value != "sensitive-material" {
-		t.Fatal("re-protecting a locked value erased it")
+		t.Fatal("re-protecting a locked value corrupted it")
 	}
 }
 
@@ -118,7 +120,7 @@ func TestMemoryLockerAllocateAndRelease(t *testing.T) {
 	copy(buf, "sensitive")
 	// A string viewing the buffer is recognized as already locked.
 	view := unsafe.String(&buf[0], 9)
-	if err := locker.protect(&view, false); err != nil {
+	if err := locker.protect(&view); err != nil {
 		t.Fatal(err)
 	}
 	if len(locker.allocations) != 1 {
@@ -150,10 +152,10 @@ func TestMemoryLockerDeduplicatesAndReleases(t *testing.T) {
 	locker := testMemoryLocker()
 	first := string([]byte("shared-secret"))
 	second := string([]byte("shared-secret"))
-	if err := locker.protect(&first, false); err != nil {
+	if err := locker.protect(&first); err != nil {
 		t.Fatal(err)
 	}
-	if err := locker.protect(&second, true); err != nil {
+	if err := locker.protect(&second); err != nil {
 		t.Fatal(err)
 	}
 	if len(locker.allocations) != 1 {
@@ -197,10 +199,10 @@ func TestMemoryLockerDefersReleaseUntilOperationsEnd(t *testing.T) {
 	})
 	value := "deployment-secret"
 	retained := "cached-secret"
-	if err := locker.protect(&value, false); err != nil {
+	if err := locker.protect(&value); err != nil {
 		t.Fatal(err)
 	}
-	if err := locker.protect(&retained, false); err != nil {
+	if err := locker.protect(&retained); err != nil {
 		t.Fatal(err)
 	}
 	alias := value
@@ -242,7 +244,7 @@ func TestMemoryLockerPendingReleaseCanBeReprotected(t *testing.T) {
 				}
 			})
 			value := "deployment-secret"
-			if err := locker.protect(&value, false); err != nil {
+			if err := locker.protect(&value); err != nil {
 				t.Fatal(err)
 			}
 			alias := value
@@ -252,7 +254,7 @@ func TestMemoryLockerPendingReleaseCanBeReprotected(t *testing.T) {
 			if err := locker.releaseValue(&value); err != nil {
 				t.Fatal(err)
 			}
-			if err := locker.protect(&alias, false); err != nil {
+			if err := locker.protect(&alias); err != nil {
 				t.Fatal(err)
 			}
 			if err := end(); err != nil {
@@ -281,7 +283,7 @@ func TestMemoryLockerIdleReleaseFailureIsRetried(t *testing.T) {
 			locker := testMemoryLocker()
 			end := locker.mu.begin(locker.releasePending)
 			value := "deployment-secret"
-			if err := locker.protect(&value, false); err != nil {
+			if err := locker.protect(&value); err != nil {
 				t.Fatal(err)
 			}
 			if err := locker.releaseValue(&value); err != nil {
@@ -320,7 +322,7 @@ func TestMemoryLockerIdleReleaseFailureIsRetried(t *testing.T) {
 func TestMemoryLockerUnlockFailureRetainsAllocation(t *testing.T) {
 	locker := testMemoryLocker()
 	value := strings.Repeat("x", 32)
-	if err := locker.protect(&value, false); err != nil {
+	if err := locker.protect(&value); err != nil {
 		t.Fatal(err)
 	}
 	want := errors.New("unlock denied")
@@ -340,7 +342,7 @@ func TestMemoryLockerUnlockFailureRetainsAllocation(t *testing.T) {
 func TestMemoryLockerErasesBeforeUnlock(t *testing.T) {
 	locker := testMemoryLocker()
 	value := "sensitive"
-	if err := locker.protect(&value, false); err != nil {
+	if err := locker.protect(&value); err != nil {
 		t.Fatal(err)
 	}
 	locker.unlock = func(address, size uintptr) error {
@@ -371,7 +373,7 @@ func TestWindowsMemoryIsActuallyLocked(t *testing.T) {
 	})
 	value := strings.Repeat("secret", 8)
 	original := unsafe.StringData(value)
-	if err := locker.protect(&value, false); err != nil {
+	if err := locker.protect(&value); err != nil {
 		t.Fatal(err)
 	}
 	if unsafe.StringData(value) == original || value != strings.Repeat("secret", 8) {

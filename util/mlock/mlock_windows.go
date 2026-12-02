@@ -96,7 +96,7 @@ func Mlock(logger *log.Logger) error {
 
 func Mlock2(logger *log.Logger, sensitive *string) error {
 	memtrace.Printf("Mlock2: protect string without erasing its source")
-	return lockedMemory.protect(sensitive, false)
+	return lockedMemory.protect(sensitive)
 }
 
 // BeginProtectedOperation prevents string reclamation until all operations end.
@@ -105,15 +105,13 @@ func BeginProtectedOperation() func() error {
 	return lockedMemory.mu.begin(lockedMemory.releasePending)
 }
 
-// Mlock2Move protects sensitive and erases the unlocked source bytes after
-// relocation. The caller must exclusively own the source backing memory; it
-// must not be shared, a substring of shared data, or a string literal.
+// Mlock2Move protects sensitive without erasing its potentially shared source.
 func Mlock2Move(logger *log.Logger, sensitive *string) error {
-	memtrace.Printf("Mlock2Move: protect string and erase its source")
-	return lockedMemory.protect(sensitive, true)
+	memtrace.Printf("Mlock2Move: protect string without erasing its source")
+	return lockedMemory.protect(sensitive)
 }
 
-func (l *memoryLocker) protect(sensitive *string, eraseSource bool) error {
+func (l *memoryLocker) protect(sensitive *string) error {
 	if sensitive == nil {
 		memtrace.Printf("protect: reject nil string pointer")
 		return errors.New("cannot lock a nil string")
@@ -151,12 +149,7 @@ func (l *memoryLocker) protect(sensitive *string, eraseSource bool) error {
 		existing := unsafe.Slice((*byte)(unsafe.Pointer(base)), int(length))
 		if subtle.ConstantTimeCompare(existing, unsafe.Slice(unsafe.StringData(*sensitive), int(length))) == 1 {
 			memtrace.Printf("protect: point string at equal locked value and add an owner")
-			source := *sensitive
 			*sensitive = unsafe.String(&existing[0], int(length))
-			if eraseSource {
-				memtrace.Printf("protect: erase original string backing")
-				clear(unsafe.Slice(unsafe.StringData(source), len(source)))
-			}
 			block.refs++
 			block.pendingRelease = false
 			l.allocations[base] = block
@@ -175,10 +168,6 @@ func (l *memoryLocker) protect(sensitive *string, eraseSource bool) error {
 	memtrace.Printf("protect: copy string into locked memory and replace its backing")
 	copy(buffer, source)
 	*sensitive = unsafe.String(unsafe.SliceData(buffer), len(buffer))
-	if eraseSource {
-		memtrace.Printf("protect: erase original string backing")
-		clear(unsafe.Slice(unsafe.StringData(source), len(source)))
-	}
 	record := l.allocations[base]
 	record.length = length
 	record.refs = 1

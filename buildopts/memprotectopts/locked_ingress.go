@@ -2,7 +2,10 @@ package memprotectopts
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
+	"errors"
 	"io"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/trimble-oss/tierceron-core/v2/internal/memtrace"
@@ -50,14 +53,17 @@ func LockedReadAll(r io.Reader) ([]byte, error) {
 	}
 }
 
-// ExtractLockedStrings copies the values of the named JSON string fields from
-// body into locked memory and redacts them in body, so a later Unmarshal of
-// body cannot copy them to unprotected storage. The returned strings are views
-// into locked memory and live until MemUnprotectAll. Values containing escape
-// sequences are left in body for the caller to protect after decoding.
+// ExtractLockedStrings decodes the named JSON string fields directly into
+// locked memory and redacts their raw values in body. All occurrences are
+// redacted; the first occurrence of each name is returned. The returned
+// strings are views into locked memory and live until MemUnprotectAll.
 func ExtractLockedStrings(body []byte, keys ...string) (map[string]string, error) {
-	memtrace.Printf("ExtractLockedStrings: scan JSON for requested unescaped string fields")
-	spans := make(map[string][2]int, len(keys))
+	memtrace.Printf("ExtractLockedStrings: scan JSON for requested string fields")
+	type fieldSpan struct {
+		key        string
+		start, end int
+	}
+	var spans []fieldSpan
 	total := 0
 	i := 0
 	for i < len(body) {
@@ -85,23 +91,32 @@ func ExtractLockedStrings(body []byte, keys ...string) (map[string]string, error
 			break
 		}
 		i = valEnd + 1
-		value := body[valStart:valEnd]
-		if len(value) == 0 || bytes.IndexByte(value, '\\') >= 0 {
-			// Empty or escaped; the decoded form differs from the raw span.
-			continue
+		key := body[keyStart:keyEnd]
+		if bytes.IndexByte(key, '\\') >= 0 {
+			decoded, err := jsontext.AppendUnquote(nil, body[keyStart-1:keyEnd+1])
+			if err != nil {
+				return nil, errors.New("invalid JSON field name")
+			}
+			key = decoded
 		}
 		for _, want := range keys {
-			if string(body[keyStart:keyEnd]) == want {
-				if _, seen := spans[want]; !seen {
-					spans[want] = [2]int{valStart, valEnd}
-					total += len(value)
+			if string(key) == want {
+				if !utf8.Valid(body[valStart:valEnd]) {
+					return nil, errors.New("invalid UTF-8 in JSON string field")
 				}
+				spans = append(spans, fieldSpan{key: want, start: valStart, end: valEnd})
+				// AppendUnquote reserves space for the entire quoted input.
+				size := valEnd - valStart + 2
+				if size > int(^uint(0)>>1)-total {
+					return nil, errors.New("JSON string fields exceed allocation limit")
+				}
+				total += size
 				break
 			}
 		}
 	}
 	extracted := make(map[string]string, len(spans))
-	if total == 0 {
+	if len(spans) == 0 {
 		memtrace.Printf("ExtractLockedStrings: no fields to extract")
 		return extracted, nil
 	}
@@ -111,14 +126,29 @@ func ExtractLockedStrings(body []byte, keys ...string) (map[string]string, error
 		return nil, err
 	}
 	offset := 0
-	for key, span := range spans {
-		memtrace.Printf("ExtractLockedStrings: copy field into locked storage and redact source")
-		value := body[span[0]:span[1]]
-		copy(locked[offset:], value)
-		extracted[key] = unsafe.String(&locked[offset], len(value))
-		offset += len(value)
+	for _, span := range spans {
+		memtrace.Printf("ExtractLockedStrings: decode field into locked storage")
+		decoded, err := jsontext.AppendUnquote(locked[offset:offset], body[span.start-1:span.end+1])
+		if unsafe.SliceData(decoded) != &locked[offset] {
+			clear(decoded)
+			return nil, errors.Join(errors.New("JSON string decoding escaped locked storage"), LockedFree(locked))
+		}
+		if err != nil {
+			return nil, errors.Join(errors.New("invalid JSON string field"), LockedFree(locked))
+		}
+		if _, seen := extracted[span.key]; !seen {
+			if len(decoded) == 0 {
+				extracted[span.key] = ""
+			} else {
+				extracted[span.key] = unsafe.String(unsafe.SliceData(decoded), len(decoded))
+			}
+		}
+		offset += len(decoded)
+	}
+	for _, span := range spans {
+		memtrace.Printf("ExtractLockedStrings: redact source field")
 		// Keep body valid JSON of identical shape while removing the secret.
-		for p := span[0]; p < span[1]; p++ {
+		for p := span.start; p < span.end; p++ {
 			body[p] = 'X'
 		}
 	}

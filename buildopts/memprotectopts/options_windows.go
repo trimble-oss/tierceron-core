@@ -93,12 +93,10 @@ func MemProtect(logger *log.Logger, sensitive *string) error {
 	return mlock.Mlock2(logger, sensitive)
 }
 
-// MemProtectMove protects sensitive memory and erases the unlocked source copy
-// left behind by relocation into dedicated locked memory. The caller must
-// exclusively own the value's backing memory; it must not be shared, a
-// substring of shared data, or a string literal.
+// MemProtectMove protects sensitive memory without erasing the source, which
+// may be shared. Use locked-first ingress to avoid an unlocked source copy.
 func MemProtectMove(logger *log.Logger, sensitive *string) error {
-	memtrace.Printf("MemProtectMove: verify provider, protect string, and erase source")
+	memtrace.Printf("MemProtectMove: verify provider and protect string without erasing source")
 	if err := MemProtectInit(logger); err != nil {
 		return err
 	}

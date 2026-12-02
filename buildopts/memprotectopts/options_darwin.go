@@ -29,9 +29,7 @@ func MemProtect(logger *log.Logger, sensitive *string) error {
 	return mlock.Mlock2(logger, sensitive)
 }
 
-// MemProtectMove protects sensitive memory and erases any unlocked source copy
-// left behind by relocation. The caller must exclusively own the value's
-// backing memory; it must not be shared, a substring, or a string literal.
+// MemProtectMove protects sensitive memory without erasing its source.
 func MemProtectMove(logger *log.Logger, sensitive *string) error {
 	return mlock.Mlock2Move(logger, sensitive)
 }

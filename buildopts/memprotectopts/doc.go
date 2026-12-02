@@ -19,10 +19,9 @@
 // its returned function until all their consumers finish. Release per-operation
 // values with MemRelease or ReleaseStringValues before ending the operation;
 // the last operation reclaims pending values while blocking new deployments.
-// Retained configuration and cached values must not be released. Relocation
-// leaves the unlocked source bytes behind: use MemProtectMove to erase them
-// when the caller exclusively owns the value's backing memory (never for
-// shared strings, substrings of shared data, or literals).
+// Retained configuration and cached values must not be released. Both
+// MemProtect and MemProtectMove leave source string bytes intact, since their
+// backing may be shared. Use locked-first ingress to avoid unprotected copies.
 // Memonly callers must protect token ingress, refresh, and derived
 // authorization strings with MemProtect. String assignments and substrings share
 // backing storage; concatenation, decoding, and cloning require a new lock.

@@ -33,6 +33,11 @@ func Mlock2Release(logger *log.Logger, sensitive *string) error {
 	return nil
 }
 
+// BeginProtectedOperation is a no-op; per-value release never unlocks mappings.
+func BeginProtectedOperation() func() error {
+	return func() error { return nil }
+}
+
 // LockedAlloc returns a zeroed buffer locked in place, so sensitive data can
 // be received directly into protected storage.
 func LockedAlloc(size int) ([]byte, error) {

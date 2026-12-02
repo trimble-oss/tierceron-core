@@ -180,6 +180,143 @@ func TestMemoryLockerDeduplicatesAndReleases(t *testing.T) {
 	}
 }
 
+func TestMemoryLockerDefersReleaseUntilOperationsEnd(t *testing.T) {
+	locker := testMemoryLocker()
+	firstEnd := locker.mu.begin(locker.releasePending)
+	secondEnd := locker.mu.begin(locker.releasePending)
+	t.Cleanup(func() {
+		if err := firstEnd(); err != nil {
+			t.Error(err)
+		}
+		if err := secondEnd(); err != nil {
+			t.Error(err)
+		}
+		if err := locker.release(); err != nil {
+			t.Error(err)
+		}
+	})
+	value := "deployment-secret"
+	retained := "cached-secret"
+	if err := locker.protect(&value, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := locker.protect(&retained, false); err != nil {
+		t.Fatal(err)
+	}
+	alias := value
+	part := value[7:]
+	if err := locker.releaseValue(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != "" || alias != "deployment-secret" || part != "ent-secret" {
+		t.Fatal("release corrupted a string still used by another operation")
+	}
+	if err := firstEnd(); err != nil {
+		t.Fatal(err)
+	}
+	if len(locker.allocations) != 2 || alias != "deployment-secret" {
+		t.Fatal("ending one operation freed memory while another was active")
+	}
+	if err := locker.release(); err == nil || alias != "deployment-secret" {
+		t.Fatal("process-wide cleanup did not reject an active operation")
+	}
+	if err := secondEnd(); err != nil {
+		t.Fatal(err)
+	}
+	if len(locker.allocations) != 1 || retained != "cached-secret" {
+		t.Fatal("idle cleanup did not preserve retained values")
+	}
+}
+
+func TestMemoryLockerPendingReleaseCanBeReprotected(t *testing.T) {
+	for _, name := range []string{"alias", "equal value"} {
+		t.Run(name, func(t *testing.T) {
+			locker := testMemoryLocker()
+			end := locker.mu.begin(locker.releasePending)
+			t.Cleanup(func() {
+				if err := end(); err != nil {
+					t.Error(err)
+				}
+				if err := locker.release(); err != nil {
+					t.Error(err)
+				}
+			})
+			value := "deployment-secret"
+			if err := locker.protect(&value, false); err != nil {
+				t.Fatal(err)
+			}
+			alias := value
+			if name == "equal value" {
+				alias = "deployment-secret"
+			}
+			if err := locker.releaseValue(&value); err != nil {
+				t.Fatal(err)
+			}
+			if err := locker.protect(&alias, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := end(); err != nil {
+				t.Fatal(err)
+			}
+			if len(locker.allocations) != 1 || alias != "deployment-secret" {
+				t.Fatal("idle cleanup freed a reprotected value")
+			}
+			if err := locker.releaseValue(&alias); err != nil {
+				t.Fatal(err)
+			}
+			if len(locker.allocations) != 0 {
+				t.Fatal("reprotected value could not be released")
+			}
+		})
+	}
+}
+
+func TestMemoryLockerIdleReleaseFailureIsRetried(t *testing.T) {
+	for _, failUnlock := range []bool{true, false} {
+		name := "free"
+		if failUnlock {
+			name = "unlock"
+		}
+		t.Run(name, func(t *testing.T) {
+			locker := testMemoryLocker()
+			end := locker.mu.begin(locker.releasePending)
+			value := "deployment-secret"
+			if err := locker.protect(&value, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := locker.releaseValue(&value); err != nil {
+				t.Fatal(err)
+			}
+			want := errors.New("cleanup denied")
+			free := locker.free
+			if failUnlock {
+				locker.unlock = func(uintptr, uintptr) error { return want }
+			} else {
+				locker.free = func(uintptr) error { return want }
+			}
+			if err := end(); !errors.Is(err, want) {
+				t.Fatalf("got %v; want %v", err, want)
+			}
+			if len(locker.allocations) != 1 {
+				t.Fatal("failed cleanup lost allocation tracking")
+			}
+			for _, block := range locker.allocations {
+				if block.length != 0 {
+					t.Fatal("erased allocation remains eligible for deduplication")
+				}
+			}
+			locker.unlock = func(uintptr, uintptr) error { return nil }
+			locker.free = free
+			if err := locker.mu.begin(locker.releasePending)(); err != nil {
+				t.Fatal(err)
+			}
+			if len(locker.allocations) != 0 || locker.allocated != 0 {
+				t.Fatal("idle cleanup did not retry the failed release")
+			}
+		})
+	}
+}
+
 func TestMemoryLockerUnlockFailureRetainsAllocation(t *testing.T) {
 	locker := testMemoryLocker()
 	value := strings.Repeat("x", 32)

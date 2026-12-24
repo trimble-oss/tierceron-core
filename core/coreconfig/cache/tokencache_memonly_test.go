@@ -71,6 +71,60 @@ func TestTokenProtectionFailureDoesNotReplaceExistingToken(t *testing.T) {
 	}
 }
 
+func TestTokenSetProtectionFailureDoesNotReplaceExistingTokens(t *testing.T) {
+	original := protectMemory
+	t.Cleanup(func() { protectMemory = original })
+	protectMemory = func(*log.Logger, *string) error { return nil }
+	tc := NewTokenCacheEmpty()
+	oldA, oldB := "old-a", "old-b"
+	if err := tc.AddTokens(map[string]TokenInfo{
+		"a": {Token: &oldA},
+		"b": {Token: &oldB},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("memory lock denied")
+	newA, newB := "new-a", "new-b"
+	protected := make(map[*string]bool)
+	protectMemory = func(_ *log.Logger, token *string) error {
+		protected[token] = true
+		if token == &newB {
+			return want
+		}
+		return nil
+	}
+	if err := tc.AddTokens(map[string]TokenInfo{
+		"a": {Token: &newA},
+		"b": {Token: &newB},
+	}); !errors.Is(err, want) {
+		t.Fatalf("got %v; want %v", err, want)
+	}
+	if !protected[&newB] || tc.GetToken("a") != &oldA || tc.GetToken("b") != &oldB {
+		t.Fatal("failed protection replaced existing credentials")
+	}
+}
+
+func TestTokenSetProtectsEveryToken(t *testing.T) {
+	original := protectMemory
+	t.Cleanup(func() { protectMemory = original })
+	protected := make(map[*string]bool)
+	protectMemory = func(_ *log.Logger, token *string) error {
+		protected[token] = true
+		return nil
+	}
+	a, b := "a", "b"
+	tc := NewTokenCacheEmpty()
+	if err := tc.AddTokens(map[string]TokenInfo{
+		"a": {Token: &a},
+		"b": {Token: &b},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !protected[&a] || !protected[&b] {
+		t.Fatal("not every cached token was protected")
+	}
+}
+
 func TestRoleProtectionFailureDoesNotReplaceExistingRole(t *testing.T) {
 	original := protectMemory
 	t.Cleanup(func() { protectMemory = original })

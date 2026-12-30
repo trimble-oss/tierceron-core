@@ -3,6 +3,8 @@ package cache
 import (
 	"errors"
 	"strings"
+	"sync"
+	"time"
 
 	cmap "github.com/orcaman/concurrent-map/v2"
 	"github.com/trimble-oss/tierceron-core/v2/buildopts/memonly"
@@ -12,16 +14,24 @@ import (
 type TokenCache struct {
 	VaultAddressPtr *string                                // Vault address
 	rcache          *cmap.ConcurrentMap[string, *[]string] // role name, role/secret
-	cache           *cmap.ConcurrentMap[string, *string]   // tokenKey, *token
+	mu              sync.RWMutex
+	cache           map[string]TokenInfo
+}
+
+// TokenInfo couples a token with its lookup-self expiration. A known zero
+// expiration denotes a non-expiring token.
+type TokenInfo struct {
+	Token           *string
+	ExpiresAt       time.Time
+	ExpirationKnown bool
 }
 
 var protectMemory = memprotectopts.MemProtect
 
 // NewTokenCacheEmpty creates an empty cache without attempting memory protection.
 func NewTokenCacheEmpty() *TokenCache {
-	ccmap := cmap.New[*string]()
 	rmap := cmap.New[*[]string]()
-	tc := &TokenCache{rcache: &rmap, cache: &ccmap}
+	tc := &TokenCache{rcache: &rmap, cache: make(map[string]TokenInfo)}
 	return tc
 }
 
@@ -43,7 +53,9 @@ func NewTokenCache(tokenKey string, token *string, vaptr *string) (*TokenCache, 
 }
 
 func (tc *TokenCache) IsEmpty() bool {
-	return tc.cache.IsEmpty() && tc.rcache.IsEmpty()
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+	return len(tc.cache) == 0 && tc.rcache.IsEmpty()
 }
 
 func (tc *TokenCache) SetVaultAddress(vaptr *string) error {
@@ -117,30 +129,86 @@ func (tc *TokenCache) GetRoleStr(roleKey *string) *[]string {
 }
 
 func (tc *TokenCache) AddToken(tokenKey string, token *string) error {
-	if len(tokenKey) == 0 {
-		return errors.New("key cannot be empty")
+	return tc.AddTokens(map[string]TokenInfo{tokenKey: {Token: token}})
+}
+
+// AddTokens validates and publishes a complete token set atomically.
+func (tc *TokenCache) AddTokens(tokens map[string]TokenInfo) error {
+	if err := prepareTokens(tokens); err != nil {
+		return err
 	}
-	if token == nil || len(*token) == 0 {
-		return errors.New("token nil or empty")
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.cache == nil {
+		tc.cache = make(map[string]TokenInfo)
 	}
-	if memonly.IsMemonly() {
-		if err := protectMemory(nil, token); err != nil {
-			return err
-		}
+	for tokenKey, info := range tokens {
+		tc.cache[tokenKey] = info
 	}
-	tc.cache.Set(tokenKey, token)
 	return nil
 }
 
+func prepareTokens(tokens map[string]TokenInfo) error {
+	if len(tokens) == 0 {
+		return errors.New("no tokens provided")
+	}
+	for tokenKey, info := range tokens {
+		if len(tokenKey) == 0 {
+			return errors.New("key cannot be empty")
+		}
+		if info.Token == nil || len(*info.Token) == 0 {
+			return errors.New("token nil or empty")
+		}
+	}
+	for _, info := range tokens {
+		if memonly.IsMemonly() {
+			if err := protectMemory(nil, info.Token); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (tc *TokenCache) replaceExpired(tokenKey string, token *string, tokens map[string]TokenInfo) (bool, error) {
+	if err := prepareTokens(tokens); err != nil {
+		return false, err
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	info, ok := tc.cache[tokenKey]
+	if !ok || !tokenExpired(info, token, time.Now()) {
+		return false, nil
+	}
+	for key, replacement := range tokens {
+		tc.cache[key] = replacement
+	}
+	return true, nil
+}
+
 func (tc *TokenCache) GetToken(tokenKey string) *string {
-	if tc.cache == nil {
-		return nil
+	info, _ := tc.GetTokenInfo(tokenKey)
+	return info.Token
+}
+
+func (tc *TokenCache) GetTokenInfo(tokenKey string) (TokenInfo, bool) {
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+	info, ok := tc.cache[tokenKey]
+	return info, ok
+}
+
+// GetTokens returns a consistent snapshot of the requested token entries.
+func (tc *TokenCache) GetTokens(keys ...string) map[string]TokenInfo {
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+	tokens := make(map[string]TokenInfo, len(keys))
+	for _, key := range keys {
+		if info, ok := tc.cache[key]; ok {
+			tokens[key] = info
+		}
 	}
-	if token, ok := tc.cache.Get(tokenKey); ok {
-		return token
-	} else {
-		return nil
-	}
+	return tokens
 }
 
 func (tc *TokenCache) GetTokenStr(tokenKeyPtr *string) *string {
@@ -148,11 +216,26 @@ func (tc *TokenCache) GetTokenStr(tokenKeyPtr *string) *string {
 }
 
 func (tc *TokenCache) Clear() {
-	tc.cache.Clear()
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	clear(tc.cache)
+}
+
+// ClearIfUntracked preserves the entire cache if any token has tracked expiry.
+func (tc *TokenCache) ClearIfUntracked() bool {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	for _, info := range tc.cache {
+		if info.ExpirationKnown {
+			return false
+		}
+	}
+	clear(tc.cache)
+	return true
 }
 
 func (tc *TokenCache) RemoveToken(tokenKey string) {
-	if len(tokenKey) > 0 && tc.cache != nil {
-		tc.cache.Remove(tokenKey)
-	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	delete(tc.cache, tokenKey)
 }

@@ -15,6 +15,7 @@ type FlowDefinition struct {
 
 type FlowMachineInitContext struct {
 	Initialize                  func(FlowMachineContext)
+	ConfigureKernel             func(string) error
 	GetFlowMachineTemplates     func() map[string]any
 	GetIdColumnType             func(string) any
 	TableGrantNotify            func(FlowMachineContext, string)
